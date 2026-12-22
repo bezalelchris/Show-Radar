@@ -1,0 +1,41 @@
+name: Scheduled sync
+# Off until the repository variable SHOWRADAR_SYNC is set to "on". Setup: README, "Notifications".
+on:
+  schedule:
+    - cron: "17 15 * * *" # 8:17 AM in Phoenix
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency: showradar-sync
+jobs:
+  sync:
+    if: vars.SHOWRADAR_SYNC == 'on'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - run: pip install -e .
+      # The database carries over between runs so changes can be detected.
+      - uses: actions/cache/restore@v4
+        with:
+          path: data/showradar.db
+          key: showradar-db-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: showradar-db-
+      - run: showradar sync --notify
+        env:
+          TICKETMASTER_API_KEY: ${{ secrets.TICKETMASTER_API_KEY }}
+          SHOWRADAR_NTFY_URL: ${{ secrets.SHOWRADAR_NTFY_URL }}
+          SHOWRADAR_SMTP_HOST: ${{ secrets.SHOWRADAR_SMTP_HOST }}
+          SHOWRADAR_SMTP_PORT: ${{ secrets.SHOWRADAR_SMTP_PORT }}
+          SHOWRADAR_SMTP_USER: ${{ secrets.SHOWRADAR_SMTP_USER }}
+          SHOWRADAR_SMTP_PASSWORD: ${{ secrets.SHOWRADAR_SMTP_PASSWORD }}
+          SHOWRADAR_EMAIL_TO: ${{ secrets.SHOWRADAR_EMAIL_TO }}
+          SHOWRADAR_FOLLOWS: ${{ secrets.SHOWRADAR_FOLLOWS }}
+      # Saved even if sending failed, so the next run can retry the unsent alerts.
+      - uses: actions/cache/save@v4
+        if: always() && hashFiles('data/showradar.db') != ''
+        with:
+          path: data/showradar.db
+          key: showradar-db-${{ github.run_id }}-${{ github.run_attempt }}

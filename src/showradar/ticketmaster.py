@@ -57,7 +57,7 @@ def _http_get(url: str) -> dict:
         raise TicketmasterError(f"Could not reach Ticketmaster: {e.reason}") from e
 
 
-def fetch_music_events(
+def fetch_music_feed(
     api_key: str,
     lat: float,
     lon: float,
@@ -65,11 +65,15 @@ def fetch_music_events(
     max_pages: int = 5,
     get: Callable[[str], dict] = _http_get,
     sleep: Callable[[float], None] = time.sleep,
-) -> list[dict]:
-    """All music events near (lat, lon), oldest first. `get`/`sleep` are injectable for tests."""
+) -> tuple[list[dict], bool]:
+    """Music events near (lat, lon), soonest first, and whether that is the whole feed.
+
+    The second value is False when max_pages cut the feed short. `get`/`sleep` are injectable for tests.
+    """
     if not api_key:
         raise TicketmasterError("TICKETMASTER_API_KEY is not set. Copy .env.example to .env and add your key.")
     events: list[dict] = []
+    complete = False
     for page in range(max_pages):
         if page:
             sleep(MIN_INTERVAL)
@@ -88,5 +92,11 @@ def fetch_music_events(
         events.extend(e for e in batch if not e.get("test"))
         total_pages = body.get("page", {}).get("totalPages", 0)
         if len(batch) < PAGE_SIZE or page + 1 >= total_pages:
+            complete = True
             break
-    return events
+    return events, complete
+
+
+def fetch_music_events(*args, **kwargs) -> list[dict]:
+    """Just the events from fetch_music_feed."""
+    return fetch_music_feed(*args, **kwargs)[0]

@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import threading
 from datetime import datetime, timezone
 from pathlib import Path
 
+from .config import PHOENIX_TZ
 from .listing import Listing, fold, from_event
 
 SCHEMA = """
@@ -47,6 +49,10 @@ CREATE TABLE IF NOT EXISTS sync_runs (
     fetched INTEGER NOT NULL,
     changes INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS notified (
+    key TEXT PRIMARY KEY,          -- see service.alert_key
+    sent_at TEXT NOT NULL
+);
 """
 
 TRACKED = ("status", "onsale_start", "local_date", "local_time", "price_min", "price_max")
@@ -65,11 +71,27 @@ class Store:
         self.conn.row_factory = sqlite3.Row
         self.conn.execute("PRAGMA foreign_keys = ON")
         self.conn.executescript(SCHEMA)
+        # FastAPI runs handlers on a thread pool over this one connection. Without the lock, a
+        # follow() landing mid-sync would commit a half-written sync.
+        self.lock = threading.RLock()
+        self._cache: dict[bool, list[Listing]] = {}
+        self._cache_version: int | None = None
 
     # ------------------------------------------------------------------ listings
-    def listings(self, include_removed: bool = False) -> list[Listing]:
-        sql = "SELECT raw FROM listings" + ("" if include_removed else " WHERE removed = 0")
-        return [from_event(json.loads(r["raw"])) for r in self.conn.execute(sql)]
+    def listings(self, removed: bool = False) -> list[Listing]:
+        """Current listings, or with removed=True the ones that have left the feed."""
+        with self.lock:
+            # data_version changes when another process (say, a scheduled sync) commits.
+            version = self.conn.execute("PRAGMA data_version").fetchone()[0]
+            if version != self._cache_version:
+                self._cache, self._cache_version = {}, version
+            if removed not in self._cache:
+                rows = self.conn.execute("SELECT raw FROM listings WHERE removed = ?", (int(removed),))
+                self._cache[removed] = [from_event(json.loads(r["raw"])) for r in rows]
+            return list(self._cache[removed])
+
+    def clear_cache(self) -> None:
+        self._cache = {}
 
     def latest_snapshots(self) -> dict[str, sqlite3.Row]:
         rows = self.conn.execute(
@@ -104,21 +126,29 @@ class Store:
         key = fold(name)
         if not key:
             raise ValueError("Artist name is empty")
-        self.conn.execute(
-            "INSERT INTO follows (key, display, created_at) VALUES (?, ?, ?) "
-            "ON CONFLICT(key) DO UPDATE SET display = excluded.display",
-            (key, name.strip(), now_iso()),
-        )
-        self.conn.commit()
+        with self.lock, self.conn:
+            self.conn.execute(
+                "INSERT INTO follows (key, display, created_at) VALUES (?, ?, ?) "
+                "ON CONFLICT(key) DO UPDATE SET display = excluded.display",
+                (key, name.strip(), now_iso()),
+            )
         return key
 
     def unfollow(self, name: str) -> bool:
-        cur = self.conn.execute("DELETE FROM follows WHERE key = ?", (fold(name),))
-        self.conn.commit()
+        with self.lock, self.conn:
+            cur = self.conn.execute("DELETE FROM follows WHERE key = ?", (fold(name),))
         return cur.rowcount > 0
 
     def follows(self) -> list[dict]:
         return [dict(r) for r in self.conn.execute("SELECT key, display FROM follows ORDER BY display")]
+
+    # ------------------------------------------------------------------ notifications
+    def notified(self) -> set[str]:
+        return {r["key"] for r in self.conn.execute("SELECT key FROM notified")}
+
+    def mark_notified(self, keys: list[str]) -> None:
+        with self.lock, self.conn:
+            self.conn.executemany("INSERT OR IGNORE INTO notified VALUES (?, ?)", [(k, now_iso()) for k in keys])
 
     def close(self) -> None:
         self.conn.close()
@@ -152,12 +182,25 @@ def _diff(prev, snap: dict) -> list[tuple[str, str | None, str | None]]:
     return out
 
 
-def apply_sync(store: Store, events: list[dict], synced_at: str | None = None) -> list[dict]:
+def apply_sync(
+    store: Store, events: list[dict], synced_at: str | None = None, complete: bool = True
+) -> list[dict]:
     """Record one sync. Returns the changes detected against the previous sync.
 
     The first sync of an empty database records listings without emitting a "new"
     change for each, so a fresh install doesn't flood the alert feed.
+
+    Pass complete=False when the feed was cut short. It is sorted by date, so listings on or after
+    the last date it reached may just be out of view and are not treated as removed.
     """
+    with store.lock:
+        try:
+            return _apply_sync(store, events, synced_at, complete)
+        finally:
+            store.clear_cache()
+
+
+def _apply_sync(store: Store, events: list[dict], synced_at: str | None, complete: bool) -> list[dict]:
     synced_at = synced_at or now_iso()
     conn = store.conn
     known = {r["id"]: bool(r["removed"]) for r in conn.execute("SELECT id, removed FROM listings")}
@@ -165,6 +208,8 @@ def apply_sync(store: Store, events: list[dict], synced_at: str | None = None) -
     previous = store.latest_snapshots()
     changes: list[tuple[str, str, str | None, str | None]] = []
     seen: set[str] = set()
+    today = datetime.fromisoformat(synced_at).astimezone(PHOENIX_TZ).date().isoformat()
+    horizon = None
 
     with conn:
         for event in events:
@@ -173,6 +218,8 @@ def apply_sync(store: Store, events: list[dict], synced_at: str | None = None) -
                 continue
             seen.add(listing.id)
             snap = _snapshot(listing)
+            if listing.local_date:
+                horizon = max(horizon or "", listing.local_date)
 
             if listing.id not in known:
                 conn.execute(
@@ -196,10 +243,16 @@ def apply_sync(store: Store, events: list[dict], synced_at: str | None = None) -
                 (listing.id, synced_at, *snap.values()),
             )
 
-        # Listings that disappeared from the feed (past, pulled, or moved out of range).
+        # Listings that disappeared from the feed. Shows that already happened leave quietly.
         for lid, removed in known.items():
-            if lid not in seen and not removed:
-                conn.execute("UPDATE listings SET removed = 1 WHERE id = ?", (lid,))
+            if lid in seen or removed:
+                continue
+            prev = previous.get(lid)
+            date = prev["local_date"] if prev is not None else None
+            if not complete and (date is None or horizon is None or date >= horizon):
+                continue
+            conn.execute("UPDATE listings SET removed = 1 WHERE id = ?", (lid,))
+            if date is None or date >= today:
                 changes.append((lid, "removed", None, None))
 
         conn.executemany(

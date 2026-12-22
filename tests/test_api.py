@@ -42,5 +42,18 @@ def test_follow_validation(client):
     assert client.post("/api/follows", json={"artist": "x" * 500}).status_code == 422
 
 
+def test_shows_expose_the_server_side_follow_key(store):
+    apply_sync(store, [make_event("MØ", artists=("MØ",)), make_event("米津玄師", artists=("米津玄師",), time="23:00:00")])
+    client = TestClient(create_app(store))
+    for show in client.get("/api/shows").json()["shows"]:
+        assert client.post("/api/follows", json={"artist": show["headliner"]}).json()["key"] == show["headliner_key"]
+        assert client.delete(f"/api/follows/{show['headliner_key']}").status_code == 204
+
+
+def test_cross_site_sync_is_refused(client):
+    assert client.post("/api/sync", headers={"Origin": "https://evil.example"}).status_code == 403
+    assert client.post("/api/sync", headers={"Origin": "http://testserver"}).status_code == 503
+
+
 def test_sync_without_settings_is_503(client):
     assert client.post("/api/sync").status_code == 503

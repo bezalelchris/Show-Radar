@@ -1,7 +1,12 @@
 from datetime import datetime, timezone
+from pathlib import Path
+
+import pytest
 
 from showradar import service
+from showradar.config import Settings
 from showradar.store import apply_sync
+from showradar.ticketmaster import TicketmasterError
 
 from .conftest import make_event
 
@@ -59,3 +64,51 @@ def test_onsale_soon_alert(store):
     assert [a["kind"] for a in soon] == ["onsale_soon"]
     later = service.alerts(store, now=datetime(2030, 1, 3, tzinfo=timezone.utc))
     assert later == []
+
+
+def _alert_kinds(store):
+    return sorted(a["kind"] for a in service.alerts(store, now=datetime(2030, 1, 2, tzinfo=timezone.utc)))
+
+
+def test_removed_followed_show_raises_an_alert(store):
+    store.follow("Kansas")
+    kansas = make_event("Kansas", id="k", artists=("Kansas",))
+    other = make_event("Other", id="o", artists=("Other",))
+    apply_sync(store, [kansas, other], T1)
+    apply_sync(store, [other], T2)
+    assert _alert_kinds(store) == ["removed"]
+    apply_sync(store, [kansas, other], "2030-01-03T00:00:00+00:00")
+    assert _alert_kinds(store) == []  # it came back
+
+
+def test_cancelled_alert_outlives_the_listing(store):
+    store.follow("Kansas")
+    other = make_event("Other", id="o", artists=("Other",))
+    apply_sync(store, [make_event("Kansas", id="k", artists=("Kansas",)), other], T1)
+    apply_sync(store, [make_event("Kansas", id="k", artists=("Kansas",), status="cancelled"), other], T2)
+    apply_sync(store, [other], "2030-01-03T00:00:00+00:00")
+    assert _alert_kinds(store) == ["removed", "status"]
+
+
+def test_removing_only_a_duplicate_listing_is_not_an_alert(store):
+    store.follow("Kansas")
+    ticket = make_event("Kansas", id="k", artists=("Kansas",))
+    apply_sync(store, [ticket, make_event("Kansas | Official Ticket + Hotel Packages", id="k2", artists=("Kansas",))], T1)
+    apply_sync(store, [ticket], T2)
+    assert _alert_kinds(store) == []
+
+
+def test_empty_feed_keeps_existing_listings(store, monkeypatch):
+    apply_sync(store, [make_event(id="a")], T1)
+    monkeypatch.setattr(service, "fetch_music_feed", lambda *a: ([], True))
+    with pytest.raises(TicketmasterError, match="no events"):
+        service.sync(store, Settings("K", Path("x"), 0, 0, 40, 5))
+    assert len(store.listings()) == 1
+
+
+def test_onsale_times_are_readable(store):
+    apply_sync(store, [make_event("Gilla Band", artists=("Gilla Band",), onsale="2030-01-02T17:00:00Z")], T1)
+    store.follow("Gilla Band")
+    alert = service.alerts(store, now=datetime(2030, 1, 1, 12, tzinfo=timezone.utc))[0]
+    assert "go on sale Wed Jan 2, 10:00 AM" in service.describe(alert)
+    assert "not announced" in service.describe({**alert, "kind": "onsale", "new": None})
