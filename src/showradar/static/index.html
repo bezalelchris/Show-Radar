@@ -123,7 +123,6 @@
 <script>
 const $ = (s) => document.querySelector(s);
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
-const fold = (s) => s.normalize("NFKD").replace(/[̀-ͯ]/g, "").toLowerCase().replace(/[^\w&+ ]/g, " ").replace(/\s+/g, " ").trim();
 const state = { q: "", genre: null, followed: false, follows: [] };
 
 async function api(path, opts = {}) {
@@ -148,8 +147,8 @@ function fmtTime(t) {
 }
 
 function showCard(s) {
-  const d = new Date(s.date + "T12:00:00");
-  const followed = state.follows.some((f) => f.key === fold(s.headliner));
+  const d = s.date ? new Date(s.date + "T12:00:00") : null;
+  const followed = state.follows.some((f) => f.key === s.headliner_key);
   const badges = [
     price(s) && `<span class="badge price">${esc(price(s))}</span>`,
     s.genre && `<span class="badge">${esc(s.genre)}</span>`,
@@ -159,7 +158,7 @@ function showCard(s) {
     s.status === "offsale" && `<span class="badge">Off sale</span>`,
     ...s.flags.map((f) => `<span class="badge warn">${esc(f)}</span>`),
   ].filter(Boolean).join("");
-  const others = s.artists.filter((a) => fold(a) !== fold(s.headliner));
+  const others = s.artists.filter((a) => a !== s.headliner);
   const merged = s.listings.length > 1 ? `
     <details><summary>${s.listings.length} listings merged into this show</summary>
       <ul>${s.listings.map((l) => `<li><a href="${esc(l.url)}" target="_blank" rel="noopener">${esc(l.name)}</a> (${esc(l.kind)})</li>`).join("")}</ul>
@@ -167,17 +166,17 @@ function showCard(s) {
   return `
     <article class="show${s.followed ? " followed" : ""}">
       <div class="date" aria-hidden="true">
-        <div class="w">${d.toLocaleDateString(undefined, { weekday: "short" })}</div>
-        <div class="d">${d.getDate()}</div>
+        <div class="w">${d ? d.toLocaleDateString(undefined, { weekday: "short" }) : "Date"}</div>
+        <div class="d">${d ? d.getDate() : "TBA"}</div>
       </div>
       <div>
         <h3 class="title"><a href="${esc(s.url)}" target="_blank" rel="noopener">${esc(s.title)}</a></h3>
-        <div class="meta">${esc(d.toLocaleDateString(undefined, { month: "short", day: "numeric" }))} · ${esc(fmtTime(s.time))} · ${esc(s.venue)}${s.city ? ", " + esc(s.city) : ""}</div>
+        <div class="meta">${esc([d && d.toLocaleDateString(undefined, { month: "short", day: "numeric" }), fmtTime(s.time), s.venue].filter(Boolean).join(" · "))}${s.city ? ", " + esc(s.city) : ""}</div>
         ${others.length ? `<div class="meta">with ${esc(others.join(", "))}</div>` : ""}
         <div class="badges">${badges}</div>
         ${merged}
       </div>
-      <button type="button" class="follow-btn" aria-pressed="${followed}" data-artist="${esc(s.headliner)}"
+      <button type="button" class="follow-btn" aria-pressed="${followed}" data-artist="${esc(s.headliner)}" data-key="${esc(s.headliner_key)}"
         aria-label="${followed ? "Unfollow" : "Follow"} ${esc(s.headliner)}">${followed ? "Following" : "Follow"}</button>
     </article>`;
 }
@@ -193,7 +192,7 @@ function renderShows(data) {
   }
   let html = "", month = "";
   for (const s of data.shows) {
-    const m = new Date(s.date + "T12:00:00").toLocaleDateString(undefined, { month: "long", year: "numeric" });
+    const m = s.date ? new Date(s.date + "T12:00:00").toLocaleDateString(undefined, { month: "long", year: "numeric" }) : "Date to be announced";
     if (m !== month) { html += `<h2 class="month">${esc(m)}</h2>`; month = m; }
     html += showCard(s);
   }
@@ -247,9 +246,9 @@ async function refreshAll() {
   await Promise.all([loadShows(), loadAlerts()]);
 }
 
-async function toggleFollow(artist, on) {
+async function toggleFollow(artist, on, key) {
   if (on) await api("/api/follows", { method: "POST", body: JSON.stringify({ artist }) });
-  else await api(`/api/follows/${encodeURIComponent(fold(artist))}`, { method: "DELETE" });
+  else await api(`/api/follows/${encodeURIComponent(key)}`, { method: "DELETE" });
   await loadFollows();
   await Promise.all([loadShows(), loadAlerts()]);
 }
@@ -270,7 +269,7 @@ $("#shows").addEventListener("click", async (e) => {
   const btn = e.target.closest(".follow-btn");
   if (!btn) return;
   btn.disabled = true;
-  try { await toggleFollow(btn.dataset.artist, btn.getAttribute("aria-pressed") !== "true"); }
+  try { await toggleFollow(btn.dataset.artist, btn.getAttribute("aria-pressed") !== "true", btn.dataset.key); }
   catch (err) { alert(err.message); btn.disabled = false; }
 });
 $("#follows").addEventListener("click", async (e) => {

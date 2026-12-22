@@ -16,7 +16,15 @@ import unicodedata
 from dataclasses import dataclass, field
 
 PACKAGE_RE = re.compile(r"\s*\|\s*official\b.*\bpackages?\b.*$", re.IGNORECASE)
-ADDON_RE = re.compile(r"\s*[-:|]?\s*\b(?:early entry|vip|upgrade|parking|meet\s*&?\s*greet)\b.*$", re.IGNORECASE)
+_ADDON = r"(?:early entry|vip|upgrade|parking|meet\s*(?:&|and)?\s*greet)"
+# Add-on words only count after a separator ("Syd - VIP Upgrade") or as a closing phrase
+# ("Syd VIP Package"), so names like "Parking Lot Party" survive.
+ADDON_RE = re.compile(
+    rf"\s*[-–:|(]\s*{_ADDON}\b.*$"
+    r"|\s+(?:early entry|parking pass|meet\s*(?:&|and)?\s*greet"
+    r"|vip(?:\s+(?:upgrade|package|experience|add-?on|ticket)s?)?)\W*$",
+    re.IGNORECASE,
+)
 AGE_RES = [
     re.compile(r"\s*[-–(]?\s*ages?\s*(\d{2})\s*\+?\s*\)?", re.IGNORECASE),
     re.compile(r"\s*\(\s*(\d{2})\s*\+?\s*(?:event)?\s*\)", re.IGNORECASE),
@@ -53,8 +61,10 @@ def clean_name(name: str) -> CleanName:
     is_package = bool(PACKAGE_RE.search(s))
     s = PACKAGE_RE.sub("", s)
 
-    is_addon = bool(ADDON_RE.search(s))
-    s = ADDON_RE.sub("", s)
+    without_addon = ADDON_RE.sub("", s)
+    is_addon = without_addon != s and bool(without_addon.strip())
+    if is_addon:
+        s = without_addon
 
     min_age = None
     for rx in AGE_RES:

@@ -1,4 +1,4 @@
-from showradar.store import apply_sync
+from showradar.store import Store, apply_sync
 
 from .conftest import make_event
 
@@ -48,6 +48,29 @@ def test_removed_and_reappearing_listing(store):
     assert [x.id for x in store.listings()] == ["a"]
     assert apply_sync(store, [make_event(id="a"), make_event(id="b")], T3) == []
     assert len(store.listings()) == 2
+
+
+def test_past_shows_leave_without_a_change(store):
+    apply_sync(store, [make_event(id="a", date="2029-12-31"), make_event(id="b")], T1)
+    assert apply_sync(store, [make_event(id="b")], T2) == []
+    assert [x.id for x in store.listings()] == ["b"]
+
+
+def test_truncated_feed_does_not_remove_listings_beyond_it(store):
+    near, mid, far = (make_event(id=i, date=d) for i, d in (("n", "2030-02-01"), ("m", "2030-03-01"), ("f", "2030-09-01")))
+    apply_sync(store, [near, mid, far], T1)
+    changes = apply_sync(store, [mid], T2, complete=False)
+    assert [(c["listing_id"], c["kind"]) for c in changes] == [("n", "removed")]
+    assert sorted(x.id for x in store.listings()) == ["f", "m"]
+
+
+def test_listing_cache_sees_other_connections(tmp_path):
+    a, b = Store(tmp_path / "x.db"), Store(tmp_path / "x.db")
+    assert a.listings() == []
+    apply_sync(b, [make_event(id="a")], T1)
+    assert [x.id for x in a.listings()] == ["a"]
+    a.close()
+    b.close()
 
 
 def test_duplicate_ids_in_one_feed_are_ignored(store):

@@ -1,6 +1,7 @@
 """Command line interface.
 
     showradar sync                  pull the latest Phoenix-area music events
+    showradar sync --notify         ...and send new alerts by push or email
     showradar follow "Tyler, The Creator"
     showradar shows --followed
     showradar alerts
@@ -12,7 +13,7 @@ from __future__ import annotations
 import argparse
 import sys
 
-from . import service
+from . import notify, service
 from .config import Settings
 from .store import Store
 from .ticketmaster import TicketmasterError
@@ -41,7 +42,8 @@ def _print_shows(rows: list[dict]) -> None:
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="showradar", description="Phoenix concert alerts from Ticketmaster.")
     sub = ap.add_subparsers(dest="cmd", required=True)
-    sub.add_parser("sync", help="fetch events and detect changes")
+    p = sub.add_parser("sync", help="fetch events and detect changes")
+    p.add_argument("--notify", action="store_true", help="send new alerts by push (ntfy) and/or email")
     p = sub.add_parser("shows", help="list upcoming shows (duplicates merged)")
     p.add_argument("query", nargs="?", help="search artist, title or venue")
     p.add_argument("--followed", action="store_true", help="only artists you follow")
@@ -60,6 +62,12 @@ def main(argv: list[str] | None = None) -> int:
     store = Store(settings.db_path)
 
     if args.cmd == "sync":
+        channels = notify.channels_from_env() if args.notify else []
+        if args.notify and not channels:
+            print("error: --notify needs SHOWRADAR_NTFY_URL or SHOWRADAR_SMTP_HOST (see README)", file=sys.stderr)
+            return 1
+        for name in settings.follows:
+            store.follow(name)
         try:
             changes = service.sync(store, settings)
         except TicketmasterError as e:
@@ -71,9 +79,16 @@ def main(argv: list[str] | None = None) -> int:
             counts[c["kind"]] = counts.get(c["kind"], 0) + 1
         summary = ", ".join(f"{v} {k}" for k, v in sorted(counts.items())) or "no changes"
         print(f"Synced {run['fetched']} listings: {summary}.")
-        new_alerts = [a for a in service.alerts(store) if a["detected_at"] == run["synced_at"]]
-        for a in new_alerts:
-            print(f"  ! {service.describe(a)}")
+        for a in service.alerts(store):
+            if a["detected_at"] == run["synced_at"] or a["kind"] == "onsale_soon":
+                print(f"  ! {service.describe(a)}")
+        if args.notify:
+            try:
+                sent = notify.send_pending(store, channels)
+            except notify.NotifyError as e:
+                print(f"error: {e} (will retry on the next sync)", file=sys.stderr)
+                return 1
+            print(f"Sent {sent} alert{'' if sent == 1 else 's'}.")
         return 0
 
     if args.cmd == "shows":

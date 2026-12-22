@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 from pathlib import Path
+from urllib.parse import urlsplit
 
-from fastapi import FastAPI, HTTPException, Query
+from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 
@@ -38,8 +39,9 @@ def create_app(store: Store, settings: Settings | None = None) -> FastAPI:
         genre: str | None = Query(None, max_length=40),
         limit: int = Query(200, ge=1, le=1000),
     ) -> dict:
-        rows = service.shows(store, q=q, followed_only=followed, genre=genre)
-        genres = sorted({s["genre"] for s in service.shows(store) if s["genre"]})
+        everything = service.shows(store)
+        genres = sorted({s["genre"] for s in everything if s["genre"]})
+        rows = service.filter_shows(everything, q=q, followed_only=followed, genre=genre)
         return {"total": len(rows), "genres": genres, "shows": rows[:limit]}
 
     @app.get("/api/follows")
@@ -64,7 +66,11 @@ def create_app(store: Store, settings: Settings | None = None) -> FastAPI:
         return [{**a, "message": service.describe(a)} for a in service.alerts(store, limit=limit)]
 
     @app.post("/api/sync")
-    def sync() -> dict:
+    def sync(request: Request) -> dict:
+        # Any website can POST to localhost, and each sync spends API quota.
+        origin = request.headers.get("origin")
+        if origin and urlsplit(origin).netloc != request.headers.get("host"):
+            raise HTTPException(403, "Cross-site sync is not allowed")
         if settings is None:
             raise HTTPException(503, "Sync is not configured")
         try:
